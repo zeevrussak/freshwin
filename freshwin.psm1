@@ -194,7 +194,7 @@ function Build-FreshWinMedia {
     $image = Join-Path $script:WorkDir ("win11-{0}-install.img" -f $Arch)
     $marker = "$image.ready"
     $isoHash = (Get-FileHash $iso -Algorithm SHA256).Hash.ToLowerInvariant()
-    $cacheKey = "$isoHash;v4"
+    $cacheKey = "$isoHash;v5"
     if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $cacheKey) -and (Test-Path $image) -and -not $Force) {
         Write-Host "install media cached: $image"
         return @{ Image = $image; Iso = $iso; IsoSource = $isoSource; IsoSha256 = $isoHash }
@@ -203,7 +203,7 @@ function Build-FreshWinMedia {
     # Pins that ride the media build.
     $wimlibZip = [string](Invoke-FreshWinCli 'stage' @('-Pin', 'wimlib', '-Dir', $isoDir) -Capture | Select-Object -Last 1)
     $wimlib = Join-Path $isoDir 'wimlib-imagex.exe'   # the archive extracts flat
-    if (-not (Test-Path $wimlib)) {
+    if (-not (Test-Path $wimlib) -or -not (Test-Path (Join-Path $isoDir 'libwim-15.dll'))) {
         & (Find-FreshWinSevenZip) x -y "-o$isoDir" $wimlibZip | Out-Null
     }
     $wimbootPin = if ($Arch -eq 'arm64') { 'wimboot-arm64' } else { 'wimboot-x64' }
@@ -225,11 +225,19 @@ function Build-FreshWinMedia {
     Invoke-FreshWinCli 'autounattend' @('-Arch', $Arch, '-Out', $unattend) | Out-Null
     Copy-Item $unattend (Join-Path $staging 'autounattend.xml') -Force
 
-    # 3. wimboot's EFI scan reads ONLY the volume root: boot.wim / boot.sdi /
-    #    BCD must live there (it pulls bootmgfw.efi out of the WIM itself).
+    # 3. wimboot's EFI scan reads ONLY the volume root, and its virtual disk
+    #    exposes each root file at multiple canonical paths (\, \Boot,
+    #    \Sources, …). boot.wim / boot.sdi / BCD at the root give it the boot
+    #    chain (it pulls bootmgfw.efi out of the WIM itself); the install
+    #    images at the root give setup.exe its \sources\install*.wim on the
+    #    boot volume — without them setup sits at a graphics-mode "no images"
+    #    dialog (silent serial, zero disk writes).
     Copy-Item (Join-Path $staging 'sources\boot.wim') (Join-Path $staging 'boot.wim') -Force
     Copy-Item (Join-Path $staging 'boot\boot.sdi') (Join-Path $staging 'boot.sdi') -Force
     Copy-Item (Join-Path $staging 'boot\bcd') (Join-Path $staging 'BCD') -Force
+    Get-ChildItem (Join-Path $staging 'sources') -Include 'install.wim', 'install*.swm' -Recurse |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $staging $_.Name) -Force }
+    Write-Host 'wimboot root layout: boot.wim + boot.sdi + BCD + install images copied to the media root'
 
     # 4. wimboot replaces cdboot as the bootloader (the original is kept).
     $bootDir = Join-Path $staging 'EFI\BOOT'
@@ -237,7 +245,7 @@ function Build-FreshWinMedia {
     $bootFile = if ($Arch -eq 'arm64') { 'BOOTAA64.EFI' } else { 'BOOTX64.EFI' }
     $bootTarget = Join-Path $bootDir $bootFile
     if (Test-Path $bootTarget) { Copy-Item $bootTarget (Join-Path $bootDir 'CDBOOT.EFI') -Force }
-    Copy-Item (Join-Path $isoDir $wimboot) $bootTarget -Force
+    Copy-Item $wimboot $bootTarget -Force
     Write-Host "bootloader: wimboot replaces cdboot at EFI\BOOT\$bootFile"
 
     # 5. Split install.wim under FAT32's 4 GiB per-file ceiling. Solid LZMS
